@@ -55,7 +55,13 @@ if [ "$RUST_TOOLCHAIN" = "stable" ]; then
 fi
 rustup toolchain install "$RUST_TOOLCHAIN" > /dev/null 2>&1 || true
 rm -rf vendor .cargo
-cargo "+$RUST_TOOLCHAIN" vendor vendor > /tmp/cargo-vendor-config.toml.tmp
+# Cargo.lock isn't committed, so this resolves every dependency afresh. By
+# default cargo picks the newest versions even if they need a newer rustc than
+# the series ships, and the build then fails on Launchpad ("rustc 1.93.1 is not
+# supported by the following packages"). "fallback" prefers versions compatible
+# with the running toolchain (no crate here sets rust-version).
+CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS=fallback \
+  cargo "+$RUST_TOOLCHAIN" vendor vendor > /tmp/cargo-vendor-config.toml.tmp
 mkdir -p .cargo
 cat /tmp/cargo-vendor-config.toml.tmp > .cargo/config.toml
 rm -f /tmp/cargo-vendor-config.toml.tmp
