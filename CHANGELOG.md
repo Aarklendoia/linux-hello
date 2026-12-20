@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.12.4](https://github.com/Aarklendoia/linux-hello/compare/v1.12.3...v1.12.4) (2026-12-20)
+
+
+### Bug Fixes
+
+* **screenlock:** unlock the user's graphical session, not the manager's ([#258](https://github.com/Aarklendoia/linux-hello/issues/258)) ([5478598](https://github.com/Aarklendoia/linux-hello/commit/547859866cfe332e9cbcaa7f155cf519ac28e41e))
+
 ## [1.12.3](https://github.com/Aarklendoia/linux-hello/compare/v1.12.2...v1.12.3) (2026-10-27)
 
 
