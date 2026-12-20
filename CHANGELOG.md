@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.12.5](https://github.com/Aarklendoia/linux-hello/compare/v1.12.4...v1.12.5) (2026-12-20)
+
+
+### Bug Fixes
+
+* **ppa:** vendor dependencies the target series' rustc can build ([#260](https://github.com/Aarklendoia/linux-hello/issues/260)) ([3eaeda9](https://github.com/Aarklendoia/linux-hello/commit/3eaeda930ffa5a0be97802faad967b6c11f045b5))
+
 ## [1.12.4](https://github.com/Aarklendoia/linux-hello/compare/v1.12.3...v1.12.4) (2026-12-20)
 
 
