@@ -101,11 +101,7 @@ pub async fn start_screenlock_watcher(
     status: SharedScreenlockStatus,
     retry_notify: Arc<Notify>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let session_id = get_session_id();
-    info!(
-        "Starting screen monitoring (uid={}, session={})",
-        user_id, session_id
-    );
+    info!("Starting screen monitoring (uid={})", user_id);
 
     let connection = zbus::Connection::session().await?;
     let proxy = ScreenSaverProxy::new(&connection).await?;
@@ -119,7 +115,7 @@ pub async fn start_screenlock_watcher(
     // The loop below already retries transient GetActive() errors every 2s,
     // so let it own that recovery instead of gating startup on it.
     tokio::spawn(async move {
-        screenlock_loop(proxy, daemon, user_id, session_id, status, retry_notify).await;
+        screenlock_loop(proxy, daemon, user_id, status, retry_notify).await;
     });
 
     Ok(())
@@ -131,7 +127,6 @@ async fn screenlock_loop(
     proxy: ScreenSaverProxy<'_>,
     daemon: Arc<RwLock<FaceAuthDaemon>>,
     user_id: u32,
-    session_id: String,
     status: SharedScreenlockStatus,
     retry_notify: Arc<Notify>,
 ) {
@@ -145,7 +140,7 @@ async fn screenlock_loop(
             _ = retry_notify.notified() => {
                 if was_active {
                     info!("Retry requested → attempting facial auth");
-                    maybe_spawn_attempt(&daemon, user_id, &session_id, &status);
+                    maybe_spawn_attempt(&daemon, user_id, &status);
                 }
                 continue;
             }
@@ -204,7 +199,6 @@ fn try_claim_attempt(status: &SharedScreenlockStatus) -> bool {
 fn maybe_spawn_attempt(
     daemon: &Arc<RwLock<FaceAuthDaemon>>,
     user_id: u32,
-    session_id: &str,
     status: &SharedScreenlockStatus,
 ) {
     if !try_claim_attempt(status) {
@@ -212,10 +206,9 @@ fn maybe_spawn_attempt(
     }
 
     let daemon = daemon.clone();
-    let session_id = session_id.to_string();
     let status = status.clone();
     tokio::spawn(async move {
-        try_face_unlock(daemon, user_id, &session_id, status).await;
+        try_face_unlock(daemon, user_id, status).await;
     });
 }
 
@@ -223,7 +216,6 @@ fn maybe_spawn_attempt(
 async fn try_face_unlock(
     daemon: Arc<RwLock<FaceAuthDaemon>>,
     user_id: u32,
-    session_id: &str,
     status: SharedScreenlockStatus,
 ) {
     // Give the lock screen time to fully render.
@@ -254,14 +246,14 @@ async fn try_face_unlock(
                 "Face recognized (id={}, score={:.3}) → unlocking",
                 face_id, similarity_score
             );
-            match unlock_session(session_id).await {
+            match unlock_session(user_id).await {
                 Ok(()) => {
                     let mut s = status.lock().unwrap();
                     s.state = ScreenlockState::Success;
                     s.message = format!("face_id={} score={:.3}", face_id, similarity_score);
                 }
                 Err(e) => {
-                    error!("loginctl unlock failed: {}", e);
+                    error!("Session unlock failed: {}", e);
                     let mut s = status.lock().unwrap();
                     s.state = ScreenlockState::Failed;
                     s.message = format!("unlock failed: {}", e);
@@ -297,9 +289,10 @@ async fn try_face_unlock(
 
 /// Unlock the KDE session via loginctl.
 /// loginctl sends org.freedesktop.login1.Session.Unlock → kscreenlocker closes.
-async fn unlock_session(session_id: &str) -> Result<(), String> {
+async fn unlock_session(user_id: u32) -> Result<(), String> {
+    let session_id = graphical_session_id(user_id).await?;
     let output = tokio::process::Command::new("loginctl")
-        .args(["unlock-session", session_id])
+        .args(["unlock-session", &session_id])
         .output()
         .await
         .map_err(|e| format!("spawn loginctl: {}", e))?;
@@ -317,36 +310,43 @@ async fn unlock_session(session_id: &str) -> Result<(), String> {
     }
 }
 
-/// Get the logind session ID of the current process.
-/// Priority: $XDG_SESSION_ID → loginctl list-sessions (user's first session).
-fn get_session_id() -> String {
-    if let Ok(id) = std::env::var("XDG_SESSION_ID") {
-        if !id.is_empty() {
-            return id;
-        }
-    }
-
-    // Synchronous fallback at startup
-    if let Ok(output) = std::process::Command::new("loginctl")
-        .args(["--no-legend", "--no-pager", "list-sessions"])
+/// Get the logind ID of the user's graphical session (logind's own `Display`
+/// property on the user object).
+///
+/// Looked up at unlock time, never cached at startup: this daemon is started
+/// by the systemd user manager, usually *before* the graphical session is
+/// registered with logind. At that point the only session the user has is the
+/// manager's own (`Class=manager`, `CanLock=no`), and unlocking that one fails
+/// with "Session does not support lock screen". The ID also changes if the
+/// user logs out and back in while the daemon keeps running.
+async fn graphical_session_id(user_id: u32) -> Result<String, String> {
+    let output = tokio::process::Command::new("loginctl")
+        .args([
+            "show-user",
+            &user_id.to_string(),
+            "--property=Display",
+            "--value",
+        ])
         .output()
-    {
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let uid = unsafe { libc::getuid() };
-        for line in stdout.lines() {
-            let parts: Vec<&str> = line.split_whitespace().collect();
-            // Format: SESSION_ID UID USER SEAT ...
-            if parts.len() >= 2 {
-                if let Ok(line_uid) = parts[1].parse::<u32>() {
-                    if line_uid == uid {
-                        return parts[0].to_string();
-                    }
-                }
-            }
-        }
-    }
+        .await
+        .map_err(|e| format!("spawn loginctl: {}", e))?;
 
-    "1".to_string()
+    if !output.status.success() {
+        return Err(format!(
+            "loginctl show-user exit={}: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    parse_display_session(&String::from_utf8_lossy(&output.stdout))
+        .ok_or_else(|| format!("no graphical session found for uid={}", user_id))
+}
+
+/// Parses `loginctl show-user --property=Display --value` output; empty when
+/// the user has no graphical session.
+fn parse_display_session(stdout: &str) -> Option<String> {
+    let id = stdout.trim();
+    (!id.is_empty()).then(|| id.to_string())
 }
 
 /// Path of the file `MainBlock.qml` reads (via a `Plasma5Support.DataSource`
@@ -571,6 +571,15 @@ mod tests {
             s.last_attempt_started = Some(Instant::now() - RETRY_COOLDOWN - Duration::from_secs(1));
         }
         assert!(try_claim_attempt(&status));
+    }
+
+    #[test]
+    fn test_parse_display_session() {
+        assert_eq!(parse_display_session("4\n"), Some("4".to_string()));
+        assert_eq!(parse_display_session("c2\n"), Some("c2".to_string()));
+        // User with only a manager session: no graphical session to unlock.
+        assert_eq!(parse_display_session("\n"), None);
+        assert_eq!(parse_display_session(""), None);
     }
 
     #[test]
